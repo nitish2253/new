@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ByajKhata — Lending &amp; Borrowing</title>
+  <link rel="stylesheet" href="/styles.css?v=5" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimal Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">₹</div>
+        <div>
+          <div class="brand-name" id="sidebar-business-name">ByajKhata</div>
+          <div class="brand-sub">Simple Loan Ledger</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">◫</span><span>Home</span>
+          <span class="nav-badge" id="nav-reminder-badge" hidden>0</span>
+        </button>
+        <button class="nav-item" data-view="loans">
+          <span class="nav-icon">⇄</span><span>Loans</span>
+        </button>
+        <button class="nav-item" data-view="parties">
+          <span class="nav-icon">◎</span><span>Parties</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙</span><span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="as-of-box">
+          <label for="global-as-of">Interest as of</label>
+          <input type="date" id="global-as-of" />
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main area -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="menu-toggle" id="menu-toggle" aria-label="Toggle menu">☰</button>
+          <h1 class="page-title" id="page-title">Home</h1>
+        </div>
+        <div class="topbar-right">
+          <span class="pill-date" id="topbar-as-of-pill"></span>
+          <button class="btn btn-soft-emerald btn-sm" id="topbar-lent">↗ Lent</button>
+          <button class="btn btn-soft-danger btn-sm" id="topbar-borrow">↙ Borrow</button>
+          <button class="btn btn-primary btn-sm" id="topbar-payment">₹ Payment Receipt</button>
+          <button class="btn btn-outline btn-sm" id="topbar-new-party">+ Party</button>
+        </div>
+      </header>
+
+      <main class="content" id="view-container">
+        <div class="loading-state">Loading...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal -->
+  <div class="modal-backdrop" id="modal-backdrop" hidden>
+    <div class="modal" id="modal-dialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="modal-title">Modal</h2>
+        <button class="icon-btn" id="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <div id="print-root" class="print-root"></div>
+
+  <script type="module" src="/js/app.js?v=5"></script>
+</body>
+</html>

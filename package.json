@@ -1,0 +1,14 @@
+{
+  "name": "byajkhata-ledger",
+  "version": "1.0.0",
+  "description": "Local full-stack lending & borrowing interest ledger with Node.js + SQLite",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/interest.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT"
+}
