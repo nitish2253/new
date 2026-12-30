@@ -692,7 +692,7 @@ async function renderSettings(container) {
             <a class="btn btn-outline btn-sm" href="/api/export/payments.csv">Export Payments CSV</a>
             <a class="btn btn-outline btn-sm" href="/api/export/parties.csv?as_of=${encodeURIComponent(state.asOf)}">Export Parties CSV</a>
           </div>
-          <div class="form-hint mt-2">Saved locally in SQLite: <code>${escapeHtml(state.dbPath)}</code></div>
+          <div class="form-hint mt-2">Cloud storage: <code>${escapeHtml(state.dbPath || 'Firebase Firestore')}</code></div>
         </div>
       </div>
     </div>

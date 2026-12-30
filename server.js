@@ -6,12 +6,29 @@ const path = require('node:path');
 const { URL } = require('node:url');
 
 const {
-  db,
-  DB_PATH,
+  getStorageInfo,
   getSettings,
   updateSettings,
   nextLoanCode,
   nextReceiptNo,
+  getAllDataSnapshot,
+  getPartyById,
+  createParty,
+  updateParty,
+  deleteParty,
+  getLoanRelations,
+  getRawLoanById,
+  getLoanById,
+  createLoan,
+  updateLoan,
+  deleteLoan,
+  addRateChange,
+  deleteRateChange,
+  addDisbursement,
+  deleteDisbursement,
+  listPayments,
+  addPayment,
+  deletePayment,
   exportBackup,
   restoreBackup,
   loadSampleData
@@ -42,6 +59,19 @@ function sendJSON(res, status, data) {
 }
 
 function readBody(req, limitBytes = 15 * 1024 * 1024) {
+  // Vercel serverless runtime may pre-parse req.body
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return Promise.resolve(req.body);
+  }
+  if (typeof req.body === 'string') {
+    if (!req.body) return Promise.resolve({});
+    try {
+      return Promise.resolve(JSON.parse(req.body));
+    } catch {
+      return Promise.reject(new Error('Invalid JSON payload'));
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -67,16 +97,7 @@ function readBody(req, limitBytes = 15 * 1024 * 1024) {
   });
 }
 
-function fetchLoanRelations(loanId) {
-  return {
-    rateChanges: db.prepare('SELECT * FROM rate_changes WHERE loan_id = ? ORDER BY effective_date ASC, id ASC').all(loanId),
-    disbursements: db.prepare('SELECT * FROM disbursements WHERE loan_id = ? ORDER BY date ASC, id ASC').all(loanId),
-    payments: db.prepare('SELECT * FROM payments WHERE loan_id = ? ORDER BY date ASC, id ASC').all(loanId)
-  };
-}
-
-function enrichLoan(loan, asOfDate = todayISO(), includeBreakdown = false) {
-  const rel = fetchLoanRelations(loan.id);
+function enrichLoanWithRelations(loan, rel, asOfDate = todayISO(), includeBreakdown = false) {
   const calc = calculateLoan({
     loan,
     rateChanges: rel.rateChanges,
@@ -105,16 +126,21 @@ function enrichLoan(loan, asOfDate = todayISO(), includeBreakdown = false) {
   };
 }
 
-function getAllEnrichedLoans(asOfDate = todayISO()) {
-  const rows = db.prepare(`
-    SELECT l.*, p.name AS party_name, p.phone AS party_phone,
-           lp.name AS lender_name, lp.phone AS lender_phone
-    FROM loans l
-    JOIN parties p ON p.id = l.party_id
-    LEFT JOIN parties lp ON lp.id = l.lender_id
-    ORDER BY l.id DESC
-  `).all();
-  return rows.map((row) => enrichLoan(row, asOfDate, false));
+async function enrichLoan(loan, asOfDate = todayISO(), includeBreakdown = false) {
+  const rel = await getLoanRelations(loan.id);
+  return enrichLoanWithRelations(loan, rel, asOfDate, includeBreakdown);
+}
+
+function enrichAllLoansFromSnapshot(snap, asOfDate = todayISO()) {
+  return snap.loans.map((loan) => {
+    const lid = Number(loan.id);
+    const rel = {
+      rateChanges: snap.ratesByLoan.get(lid) || [],
+      disbursements: snap.disbByLoan.get(lid) || [],
+      payments: snap.payByLoan.get(lid) || []
+    };
+    return enrichLoanWithRelations(loan, rel, asOfDate, false);
+  });
 }
 
 function csvEscape(val) {
@@ -150,7 +176,6 @@ function serveStatic(reqPath, res) {
   }
   fs.readFile(fullPath, (err, content) => {
     if (err) {
-      // Fallback to SPA index.html for unknown non-asset paths
       if (!path.extname(cleanPath)) {
         fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (err2, html) => {
           if (err2) {
@@ -190,10 +215,16 @@ async function handleAPI(req, res, url) {
     ? url.searchParams.get('as_of')
     : todayISO();
 
+  // ---- Health ----
+  if (p === '/api/health' && method === 'GET') {
+    return sendJSON(res, 200, { ok: true, today: todayISO(), storage: getStorageInfo() });
+  }
+
   // ---- Dashboard ----
   if (p === '/api/dashboard' && method === 'GET') {
-    const loans = getAllEnrichedLoans(asOf);
-    const settings = getSettings();
+    const [snap, settings] = await Promise.all([getAllDataSnapshot(), getSettings()]);
+    const loans = enrichAllLoansFromSnapshot(snap, asOf);
+    const loanMap = new Map(snap.loans.map((l) => [Number(l.id), l]));
     const reminderDays = Math.max(1, parseInt(settings.reminder_days || '14', 10));
 
     let totalLentPrincipal = 0;
@@ -249,17 +280,20 @@ async function handleAPI(req, res, url) {
     overdueLoans.sort((a, b) => b.calc.days_overdue - a.calc.days_overdue);
     upcomingLoans.sort((a, b) => a.calc.days_until_due - b.calc.days_until_due);
 
-    const recentPayments = db.prepare(`
-      SELECT py.*, l.loan_code, l.direction, p.name AS party_name
-      FROM payments py
-      JOIN loans l ON l.id = py.loan_id
-      JOIN parties p ON p.id = l.party_id
-      ORDER BY py.date DESC, py.id DESC
-      LIMIT 10
-    `).all();
+    const recentPayments = [...snap.payments]
+      .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : Number(b.id) - Number(a.id)))
+      .slice(0, 10)
+      .map((py) => {
+        const l = loanMap.get(Number(py.loan_id));
+        return {
+          ...py,
+          loan_code: l ? l.loan_code : '',
+          direction: l ? l.direction : 'lent',
+          party_name: l ? l.party_name : ''
+        };
+      });
 
-    // 6-month cash flow (inflow = payments received on lent loans + borrowings taken;
-    // outflow = loans lent + payments made on borrowed loans)
+    // 6-month cash flow
     const months = [];
     const now = new Date();
     for (let i = 5; i >= 0; i--) {
@@ -270,14 +304,12 @@ async function handleAPI(req, res, url) {
     }
     const monthMap = new Map(months.map((m) => [m.ym, m]));
 
-    const allPayRows = db.prepare(`
-      SELECT py.date, py.total_amount, py.interest_paid, l.direction
-      FROM payments py JOIN loans l ON l.id = py.loan_id
-    `).all();
-    for (const r of allPayRows) {
+    for (const r of snap.payments) {
       const m = monthMap.get(String(r.date).slice(0, 7));
       if (!m) continue;
-      if (r.direction === 'lent') {
+      const l = loanMap.get(Number(r.loan_id));
+      if (!l) continue;
+      if (l.direction === 'lent') {
         m.inflow = round2(m.inflow + r.total_amount);
         m.interest_in = round2(m.interest_in + r.interest_paid);
       } else {
@@ -286,8 +318,7 @@ async function handleAPI(req, res, url) {
       }
     }
 
-    const allLoanRows = db.prepare('SELECT start_date, principal, direction FROM loans').all();
-    for (const r of allLoanRows) {
+    for (const r of snap.loans) {
       const m = monthMap.get(String(r.start_date).slice(0, 7));
       if (!m) continue;
       if (r.direction === 'lent') {
@@ -297,24 +328,21 @@ async function handleAPI(req, res, url) {
       }
     }
 
-    const allDisbRows = db.prepare(`
-      SELECT d.date, d.amount, l.direction FROM disbursements d JOIN loans l ON l.id = d.loan_id
-    `).all();
-    for (const r of allDisbRows) {
+    for (const r of snap.disbursements) {
       const m = monthMap.get(String(r.date).slice(0, 7));
       if (!m) continue;
-      if (r.direction === 'lent') {
+      const l = loanMap.get(Number(r.loan_id));
+      if (!l) continue;
+      if (l.direction === 'lent') {
         m.outflow = round2(m.outflow + r.amount);
       } else {
         m.inflow = round2(m.inflow + r.amount);
       }
     }
 
-    const partyCount = db.prepare('SELECT COUNT(*) AS c FROM parties').get().c;
-
     return sendJSON(res, 200, {
       as_of_date: asOf,
-      party_count: partyCount,
+      party_count: snap.parties.length,
       loan_count: loans.length,
       summary: {
         total_lent_principal: round2(totalLentPrincipal),
@@ -343,16 +371,17 @@ async function handleAPI(req, res, url) {
 
   // ---- Parties ----
   if (p === '/api/parties' && method === 'GET') {
-    const parties = db.prepare('SELECT * FROM parties ORDER BY name COLLATE NOCASE ASC').all();
-    const loans = getAllEnrichedLoans(asOf);
+    const snap = await getAllDataSnapshot();
+    const loans = enrichAllLoansFromSnapshot(snap, asOf);
     const byParty = new Map();
     for (const l of loans) {
-      if (!byParty.has(l.party_id)) byParty.set(l.party_id, []);
-      byParty.get(l.party_id).push(l);
+      const pid = Number(l.party_id);
+      if (!byParty.has(pid)) byParty.set(pid, []);
+      byParty.get(pid).push(l);
     }
 
-    const enriched = parties.map((pt) => {
-      const pLoans = byParty.get(pt.id) || [];
+    const enriched = snap.parties.map((pt) => {
+      const pLoans = byParty.get(Number(pt.id)) || [];
       let lentOut = 0;
       let borrowedOut = 0;
       let lentPrincipal = 0;
@@ -400,22 +429,7 @@ async function handleAPI(req, res, url) {
     const body = await readBody(req);
     const name = String(body.name || '').trim();
     if (!name) return sendJSON(res, 400, { error: 'Party name is required.' });
-    const partyType = ['customer', 'lender', 'both'].includes(body.party_type) ? body.party_type : 'both';
-
-    const info = db.prepare(`
-      INSERT INTO parties (name, phone, email, address, city, party_type, id_proof, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      name,
-      String(body.phone || '').trim(),
-      String(body.email || '').trim(),
-      String(body.address || '').trim(),
-      String(body.city || '').trim(),
-      partyType,
-      String(body.id_proof || '').trim(),
-      String(body.notes || '').trim()
-    );
-    const created = db.prepare('SELECT * FROM parties WHERE id = ?').get(info.lastInsertRowid);
+    const created = await createParty(body);
     return sendJSON(res, 201, created);
   }
 
@@ -423,34 +437,46 @@ async function handleAPI(req, res, url) {
   if (partyMatch) {
     const partyId = Number(partyMatch[1]);
     if (method === 'GET') {
-      const party = db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId);
+      const snap = await getAllDataSnapshot();
+      const party = snap.partyMap.get(partyId);
       if (!party) return sendJSON(res, 404, { error: 'Party not found.' });
-      const loanRows = db.prepare(`
-        SELECT l.*, p.name AS party_name, p.phone AS party_phone,
-               lp.name AS lender_name, lp.phone AS lender_phone
-        FROM loans l
-        JOIN parties p ON p.id = l.party_id
-        LEFT JOIN parties lp ON lp.id = l.lender_id
-        WHERE l.party_id = ?
-        ORDER BY l.start_date DESC, l.id DESC
-      `).all(partyId);
-      const loans = loanRows.map((row) => enrichLoan(row, asOf, false));
 
-      const payments = db.prepare(`
-        SELECT py.*, l.loan_code, l.direction
-        FROM payments py JOIN loans l ON l.id = py.loan_id
-        WHERE l.party_id = ?
-        ORDER BY py.date DESC, py.id DESC
-      `).all(partyId);
+      const partyLoansRaw = snap.loans
+        .filter((l) => Number(l.party_id) === partyId)
+        .sort((a, b) => (a.start_date < b.start_date ? 1 : a.start_date > b.start_date ? -1 : Number(b.id) - Number(a.id)));
 
-      const disbursements = db.prepare(`
-        SELECT d.*, l.loan_code, l.direction
-        FROM disbursements d JOIN loans l ON l.id = d.loan_id
-        WHERE l.party_id = ?
-        ORDER BY d.date DESC, d.id DESC
-      `).all(partyId);
+      const loans = partyLoansRaw.map((loan) => {
+        const lid = Number(loan.id);
+        return enrichLoanWithRelations(
+          loan,
+          {
+            rateChanges: snap.ratesByLoan.get(lid) || [],
+            disbursements: snap.disbByLoan.get(lid) || [],
+            payments: snap.payByLoan.get(lid) || []
+          },
+          asOf,
+          false
+        );
+      });
 
-      // Combined chronological timeline
+      const partyLoanMap = new Map(partyLoansRaw.map((l) => [Number(l.id), l]));
+
+      const payments = snap.payments
+        .filter((py) => partyLoanMap.has(Number(py.loan_id)))
+        .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : Number(b.id) - Number(a.id)))
+        .map((py) => {
+          const l = partyLoanMap.get(Number(py.loan_id));
+          return { ...py, loan_code: l.loan_code, direction: l.direction };
+        });
+
+      const disbursements = snap.disbursements
+        .filter((d) => partyLoanMap.has(Number(d.loan_id)))
+        .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : Number(b.id) - Number(a.id)))
+        .map((d) => {
+          const l = partyLoanMap.get(Number(d.loan_id));
+          return { ...d, loan_code: l.loan_code, direction: l.direction };
+        });
+
       const timeline = [];
       for (const l of loans) {
         timeline.push({
@@ -534,53 +560,39 @@ async function handleAPI(req, res, url) {
     }
 
     if (method === 'PUT') {
-      const existing = db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId);
+      const existing = await getPartyById(partyId);
       if (!existing) return sendJSON(res, 404, { error: 'Party not found.' });
       const body = await readBody(req);
       const name = String(body.name ?? existing.name).trim();
       if (!name) return sendJSON(res, 400, { error: 'Party name is required.' });
-      const partyType = ['customer', 'lender', 'both'].includes(body.party_type) ? body.party_type : existing.party_type;
-      db.prepare(`
-        UPDATE parties SET name = ?, phone = ?, email = ?, address = ?, city = ?, party_type = ?, id_proof = ?, notes = ?
-        WHERE id = ?
-      `).run(
-        name,
-        String(body.phone ?? existing.phone).trim(),
-        String(body.email ?? existing.email).trim(),
-        String(body.address ?? existing.address).trim(),
-        String(body.city ?? existing.city).trim(),
-        partyType,
-        String(body.id_proof ?? existing.id_proof).trim(),
-        String(body.notes ?? existing.notes).trim(),
-        partyId
-      );
-      return sendJSON(res, 200, db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId));
+      const updated = await updateParty(partyId, body);
+      return sendJSON(res, 200, updated);
     }
 
     if (method === 'DELETE') {
-      const existing = db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId);
-      if (!existing) return sendJSON(res, 404, { error: 'Party not found.' });
-      db.prepare('DELETE FROM parties WHERE id = ?').run(partyId);
+      const ok = await deleteParty(partyId);
+      if (!ok) return sendJSON(res, 404, { error: 'Party not found.' });
       return sendJSON(res, 200, { ok: true });
     }
   }
 
   // ---- Loans ----
   if (p === '/api/loans' && method === 'GET') {
-    const loans = getAllEnrichedLoans(asOf);
+    const snap = await getAllDataSnapshot();
+    const loans = enrichAllLoansFromSnapshot(snap, asOf);
     return sendJSON(res, 200, { as_of_date: asOf, loans });
   }
 
   if (p === '/api/loans' && method === 'POST') {
     const body = await readBody(req);
     const partyId = Number(body.party_id);
-    const party = db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId);
+    const party = await getPartyById(partyId);
     if (!party) return sendJSON(res, 400, { error: 'Valid party is required.' });
 
     let lenderId = null;
     if (body.lender_id !== undefined && body.lender_id !== null && body.lender_id !== '') {
       const lid = Number(body.lender_id);
-      const lender = db.prepare('SELECT id FROM parties WHERE id = ?').get(lid);
+      const lender = await getPartyById(lid);
       if (!lender) return sendJSON(res, 400, { error: 'Valid lender is required.' });
       lenderId = lid;
     }
@@ -598,50 +610,40 @@ async function handleAPI(req, res, url) {
     const rateUnit = body.rate_unit === 'pa' ? 'pa' : 'pm';
     const compounding = ['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(body.compounding)
       ? body.compounding : 'monthly';
-    const dayCount = 'actual';
     const startDate = validateDate(body.start_date, 'Start date');
     const dueDate = body.due_date ? validateDate(body.due_date, 'Due date') : null;
-    const loanCode = String(body.loan_code || '').trim() || nextLoanCode(direction);
+    const loanCode = String(body.loan_code || '').trim() || await nextLoanCode(direction);
 
-    const info = db.prepare(`
-      INSERT INTO loans (loan_code, party_id, lender_id, direction, principal, interest_type, rate, rate_unit, compounding, day_count, start_date, due_date, status, collateral, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
-    `).run(
-      loanCode, partyId, lenderId, direction, principal, interestType, rate, rateUnit,
-      compounding, dayCount, startDate, dueDate,
-      String(body.collateral || '').trim(),
-      String(body.notes || '').trim()
-    );
+    const created = await createLoan({
+      loan_code: loanCode,
+      party_id: partyId,
+      lender_id: lenderId,
+      direction,
+      principal,
+      interest_type: interestType,
+      rate,
+      rate_unit: rateUnit,
+      compounding,
+      start_date: startDate,
+      due_date: dueDate,
+      collateral: body.collateral,
+      notes: body.notes
+    });
 
-    const created = db.prepare(`
-      SELECT l.*, p.name AS party_name, p.phone AS party_phone,
-             lp.name AS lender_name, lp.phone AS lender_phone
-      FROM loans l
-      JOIN parties p ON p.id = l.party_id
-      LEFT JOIN parties lp ON lp.id = l.lender_id
-      WHERE l.id = ?
-    `).get(info.lastInsertRowid);
-    return sendJSON(res, 201, enrichLoan(created, asOf, true));
+    return sendJSON(res, 201, await enrichLoan(created, asOf, true));
   }
 
   const loanMatch = /^\/api\/loans\/(\d+)$/.exec(p);
   if (loanMatch) {
     const loanId = Number(loanMatch[1]);
     if (method === 'GET') {
-      const row = db.prepare(`
-        SELECT l.*, p.name AS party_name, p.phone AS party_phone, p.address AS party_address, p.city AS party_city,
-               lp.name AS lender_name, lp.phone AS lender_phone
-        FROM loans l
-        JOIN parties p ON p.id = l.party_id
-        LEFT JOIN parties lp ON lp.id = l.lender_id
-        WHERE l.id = ?
-      `).get(loanId);
+      const row = await getLoanById(loanId);
       if (!row) return sendJSON(res, 404, { error: 'Loan not found.' });
-      return sendJSON(res, 200, enrichLoan(row, asOf, true));
+      return sendJSON(res, 200, await enrichLoan(row, asOf, true));
     }
 
     if (method === 'PUT') {
-      const existing = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+      const existing = await getRawLoanById(loanId);
       if (!existing) return sendJSON(res, 404, { error: 'Loan not found.' });
       const body = await readBody(req);
 
@@ -652,7 +654,7 @@ async function handleAPI(req, res, url) {
           lenderId = null;
         } else {
           const lid = Number(body.lender_id);
-          const lender = db.prepare('SELECT id FROM parties WHERE id = ?').get(lid);
+          const lender = await getPartyById(lid);
           if (!lender) return sendJSON(res, 400, { error: 'Valid lender is required.' });
           lenderId = lid;
         }
@@ -663,7 +665,6 @@ async function handleAPI(req, res, url) {
       const rate = body.rate !== undefined ? Number(body.rate) : existing.rate;
       const rateUnit = body.rate_unit !== undefined ? (body.rate_unit === 'pa' ? 'pa' : 'pm') : existing.rate_unit;
       const compounding = ['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(body.compounding) ? body.compounding : existing.compounding;
-      const dayCount = 'actual';
       const startDate = body.start_date !== undefined ? validateDate(body.start_date, 'Start date') : existing.start_date;
       const dueDate = body.due_date === '' || body.due_date === null
         ? null
@@ -680,33 +681,29 @@ async function handleAPI(req, res, url) {
         return sendJSON(res, 400, { error: 'Rate must be 0 or greater.' });
       }
 
-      db.prepare(`
-        UPDATE loans SET party_id = ?, lender_id = ?, direction = ?, principal = ?, interest_type = ?, rate = ?, rate_unit = ?,
-          compounding = ?, day_count = ?, start_date = ?, due_date = ?, status = ?, closed_date = ?, collateral = ?, notes = ?
-        WHERE id = ?
-      `).run(
-        partyId, lenderId, direction, principal, interestType, rate, rateUnit, compounding, dayCount,
-        startDate, dueDate, status, closedDate,
-        String(body.collateral ?? existing.collateral).trim(),
-        String(body.notes ?? existing.notes).trim(),
-        loanId
-      );
+      const updated = await updateLoan(loanId, {
+        party_id: partyId,
+        lender_id: lenderId,
+        direction,
+        principal,
+        interest_type: interestType,
+        rate,
+        rate_unit: rateUnit,
+        compounding,
+        start_date: startDate,
+        due_date: dueDate,
+        status,
+        closed_date: closedDate,
+        collateral: String(body.collateral ?? existing.collateral).trim(),
+        notes: String(body.notes ?? existing.notes).trim()
+      });
 
-      const updated = db.prepare(`
-        SELECT l.*, p.name AS party_name, p.phone AS party_phone,
-               lp.name AS lender_name, lp.phone AS lender_phone
-        FROM loans l
-        JOIN parties p ON p.id = l.party_id
-        LEFT JOIN parties lp ON lp.id = l.lender_id
-        WHERE l.id = ?
-      `).get(loanId);
-      return sendJSON(res, 200, enrichLoan(updated, asOf, true));
+      return sendJSON(res, 200, await enrichLoan(updated, asOf, true));
     }
 
     if (method === 'DELETE') {
-      const existing = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
-      if (!existing) return sendJSON(res, 404, { error: 'Loan not found.' });
-      db.prepare('DELETE FROM loans WHERE id = ?').run(loanId);
+      const ok = await deleteLoan(loanId);
+      if (!ok) return sendJSON(res, 404, { error: 'Loan not found.' });
       return sendJSON(res, 200, { ok: true });
     }
   }
@@ -715,7 +712,7 @@ async function handleAPI(req, res, url) {
   const rateChangePostMatch = /^\/api\/loans\/(\d+)\/rates$/.exec(p);
   if (rateChangePostMatch && method === 'POST') {
     const loanId = Number(rateChangePostMatch[1]);
-    const loan = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+    const loan = await getLoanById(loanId);
     if (!loan) return sendJSON(res, 404, { error: 'Loan not found.' });
     const body = await readBody(req);
     const effectiveDate = validateDate(body.effective_date, 'Effective date');
@@ -723,26 +720,20 @@ async function handleAPI(req, res, url) {
     if (!Number.isFinite(rate) || rate < 0) return sendJSON(res, 400, { error: 'Rate must be 0 or greater.' });
     const rateUnit = body.rate_unit === 'pa' ? 'pa' : 'pm';
 
-    db.prepare(`
-      INSERT INTO rate_changes (loan_id, effective_date, rate, rate_unit, notes)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(loanId, effectiveDate, rate, rateUnit, String(body.notes || '').trim());
+    await addRateChange({
+      loan_id: loanId,
+      effective_date: effectiveDate,
+      rate,
+      rate_unit: rateUnit,
+      notes: body.notes
+    });
 
-    const updated = db.prepare(`
-      SELECT l.*, p.name AS party_name, p.phone AS party_phone,
-             lp.name AS lender_name, lp.phone AS lender_phone
-      FROM loans l
-      JOIN parties p ON p.id = l.party_id
-      LEFT JOIN parties lp ON lp.id = l.lender_id
-      WHERE l.id = ?
-    `).get(loanId);
-    return sendJSON(res, 201, enrichLoan(updated, asOf, true));
+    return sendJSON(res, 201, await enrichLoan(loan, asOf, true));
   }
 
   const rateDelMatch = /^\/api\/rates\/(\d+)$/.exec(p);
   if (rateDelMatch && method === 'DELETE') {
-    const id = Number(rateDelMatch[1]);
-    db.prepare('DELETE FROM rate_changes WHERE id = ?').run(id);
+    await deleteRateChange(Number(rateDelMatch[1]));
     return sendJSON(res, 200, { ok: true });
   }
 
@@ -750,53 +741,41 @@ async function handleAPI(req, res, url) {
   const disbPostMatch = /^\/api\/loans\/(\d+)\/disbursements$/.exec(p);
   if (disbPostMatch && method === 'POST') {
     const loanId = Number(disbPostMatch[1]);
-    const loan = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+    const loan = await getLoanById(loanId);
     if (!loan) return sendJSON(res, 404, { error: 'Loan not found.' });
     const body = await readBody(req);
     const date = validateDate(body.date, 'Disbursement date');
     const amount = Number(body.amount);
     if (!Number.isFinite(amount) || amount <= 0) return sendJSON(res, 400, { error: 'Amount must be greater than 0.' });
 
-    db.prepare(`
-      INSERT INTO disbursements (loan_id, date, amount, payment_mode, reference_no, notes)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      loanId, date, amount,
-      String(body.payment_mode || 'Cash').trim(),
-      String(body.reference_no || '').trim(),
-      String(body.notes || '').trim()
-    );
+    await addDisbursement({
+      loan_id: loanId,
+      date,
+      amount,
+      payment_mode: body.payment_mode,
+      reference_no: body.reference_no,
+      notes: body.notes
+    });
 
-    const updated = db.prepare(`
-      SELECT l.*, p.name AS party_name, p.phone AS party_phone
-      FROM loans l JOIN parties p ON p.id = l.party_id WHERE l.id = ?
-    `).get(loanId);
-    return sendJSON(res, 201, enrichLoan(updated, asOf, true));
+    return sendJSON(res, 201, await enrichLoan(loan, asOf, true));
   }
 
   const disbDelMatch = /^\/api\/disbursements\/(\d+)$/.exec(p);
   if (disbDelMatch && method === 'DELETE') {
-    const id = Number(disbDelMatch[1]);
-    db.prepare('DELETE FROM disbursements WHERE id = ?').run(id);
+    await deleteDisbursement(Number(disbDelMatch[1]));
     return sendJSON(res, 200, { ok: true });
   }
 
   // ---- Payments ----
   if (p === '/api/payments' && method === 'GET') {
-    const rows = db.prepare(`
-      SELECT py.*, l.loan_code, l.direction, p.id AS party_id, p.name AS party_name
-      FROM payments py
-      JOIN loans l ON l.id = py.loan_id
-      JOIN parties p ON p.id = l.party_id
-      ORDER BY py.date DESC, py.id DESC
-    `).all();
+    const rows = await listPayments();
     return sendJSON(res, 200, { payments: rows });
   }
 
   const payPostMatch = /^\/api\/loans\/(\d+)\/payments$/.exec(p);
   if (payPostMatch && method === 'POST') {
     const loanId = Number(payPostMatch[1]);
-    const loan = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+    const loan = await getRawLoanById(loanId);
     if (!loan) return sendJSON(res, 404, { error: 'Loan not found.' });
     const body = await readBody(req);
     const date = validateDate(body.date, 'Payment date');
@@ -814,42 +793,33 @@ async function handleAPI(req, res, url) {
       return sendJSON(res, 400, { error: 'Interest Paid + Principal Paid must equal Total Amount.' });
     }
 
-    const receiptNo = String(body.receipt_no || '').trim() || nextReceiptNo();
-    const info = db.prepare(`
-      INSERT INTO payments (receipt_no, loan_id, date, total_amount, interest_paid, principal_paid, payment_mode, reference_no, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      receiptNo, loanId, date, totalAmount, interestPaid, principalPaid,
-      String(body.payment_mode || 'Cash').trim(),
-      String(body.reference_no || '').trim(),
-      String(body.notes || '').trim()
-    );
+    const receiptNo = String(body.receipt_no || '').trim() || await nextReceiptNo();
+    const createdPayment = await addPayment({
+      receipt_no: receiptNo,
+      loan_id: loanId,
+      date,
+      total_amount: totalAmount,
+      interest_paid: interestPaid,
+      principal_paid: principalPaid,
+      payment_mode: body.payment_mode,
+      reference_no: body.reference_no,
+      notes: body.notes
+    });
 
-    // Optional auto-close if user requested closing the loan on settlement
     if (body.close_loan) {
-      db.prepare("UPDATE loans SET status = 'closed', closed_date = ? WHERE id = ?").run(date, loanId);
+      await updateLoan(loanId, { status: 'closed', closed_date: date });
     }
 
-    const createdPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(info.lastInsertRowid);
-    const updatedLoan = db.prepare(`
-      SELECT l.*, p.name AS party_name, p.phone AS party_phone,
-             lp.name AS lender_name, lp.phone AS lender_phone
-      FROM loans l
-      JOIN parties p ON p.id = l.party_id
-      LEFT JOIN parties lp ON lp.id = l.lender_id
-      WHERE l.id = ?
-    `).get(loanId);
-
+    const updatedLoan = await getLoanById(loanId);
     return sendJSON(res, 201, {
       payment: createdPayment,
-      loan: enrichLoan(updatedLoan, asOf, true)
+      loan: await enrichLoan(updatedLoan, asOf, true)
     });
   }
 
   const payDelMatch = /^\/api\/payments\/(\d+)$/.exec(p);
   if (payDelMatch && method === 'DELETE') {
-    const id = Number(payDelMatch[1]);
-    db.prepare('DELETE FROM payments WHERE id = ?').run(id);
+    await deletePayment(Number(payDelMatch[1]));
     return sendJSON(res, 200, { ok: true });
   }
 
@@ -879,12 +849,12 @@ async function handleAPI(req, res, url) {
   const quoteMatch = /^\/api\/loans\/(\d+)\/quote$/.exec(p);
   if (quoteMatch && method === 'GET') {
     const loanId = Number(quoteMatch[1]);
-    const row = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+    const row = await getRawLoanById(loanId);
     if (!row) return sendJSON(res, 404, { error: 'Loan not found.' });
     const date = url.searchParams.get('date') && /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('date'))
       ? url.searchParams.get('date')
       : todayISO();
-    const rel = fetchLoanRelations(loanId);
+    const rel = await getLoanRelations(loanId);
     const calc = calculateLoan({ loan: row, ...rel, asOfDate: date });
     return sendJSON(res, 200, {
       date,
@@ -899,14 +869,21 @@ async function handleAPI(req, res, url) {
     const fromDate = url.searchParams.get('from') || '2000-01-01';
     const toDate = url.searchParams.get('to') || todayISO();
 
-    const payments = db.prepare(`
-      SELECT py.*, l.loan_code, l.direction, p.name AS party_name
-      FROM payments py
-      JOIN loans l ON l.id = py.loan_id
-      JOIN parties p ON p.id = l.party_id
-      WHERE py.date >= ? AND py.date <= ?
-      ORDER BY py.date DESC, py.id DESC
-    `).all(fromDate, toDate);
+    const snap = await getAllDataSnapshot();
+    const loanMap = new Map(snap.loans.map((l) => [Number(l.id), l]));
+
+    const payments = snap.payments
+      .filter((py) => py.date >= fromDate && py.date <= toDate)
+      .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : Number(b.id) - Number(a.id)))
+      .map((py) => {
+        const l = loanMap.get(Number(py.loan_id));
+        return {
+          ...py,
+          loan_code: l ? l.loan_code : '',
+          direction: l ? l.direction : 'lent',
+          party_name: l ? l.party_name : ''
+        };
+      });
 
     let interestReceived = 0;
     let principalRecovered = 0;
@@ -922,12 +899,13 @@ async function handleAPI(req, res, url) {
       }
     }
 
-    const loans = getAllEnrichedLoans(asOf);
+    const loans = enrichAllLoansFromSnapshot(snap, asOf);
     const partyTotals = new Map();
     for (const l of loans) {
-      if (!partyTotals.has(l.party_id)) {
-        partyTotals.set(l.party_id, {
-          party_id: l.party_id,
+      const pid = Number(l.party_id);
+      if (!partyTotals.has(pid)) {
+        partyTotals.set(pid, {
+          party_id: pid,
           party_name: l.party_name,
           lent_outstanding: 0,
           borrowed_outstanding: 0,
@@ -937,7 +915,7 @@ async function handleAPI(req, res, url) {
           interest_paid: 0
         });
       }
-      const pt = partyTotals.get(l.party_id);
+      const pt = partyTotals.get(pid);
       if (l.direction === 'lent') {
         pt.interest_earned += l.calc.total_interest_paid;
         if (l.status === 'active') {
@@ -982,7 +960,8 @@ async function handleAPI(req, res, url) {
 
   // ---- CSV Exports (Excel compatible with UTF-8 BOM) ----
   if (p === '/api/export/loans.csv' && method === 'GET') {
-    const loans = getAllEnrichedLoans(asOf);
+    const snap = await getAllDataSnapshot();
+    const loans = enrichAllLoansFromSnapshot(snap, asOf);
     const headers = [
       'Loan Code', 'Direction', 'Party', 'Phone', 'Lender', 'Status', 'Start Date', 'Due Date',
       'Initial Principal (₹)', 'Total Disbursed (₹)', 'Interest Type', 'Compounding',
@@ -1003,11 +982,7 @@ async function handleAPI(req, res, url) {
   }
 
   if (p === '/api/export/payments.csv' && method === 'GET') {
-    const rowsData = db.prepare(`
-      SELECT py.*, l.loan_code, l.direction, p.name AS party_name
-      FROM payments py JOIN loans l ON l.id = py.loan_id JOIN parties p ON p.id = l.party_id
-      ORDER BY py.date DESC, py.id DESC
-    `).all();
+    const rowsData = await listPayments();
     const headers = [
       'Receipt No', 'Date', 'Loan Code', 'Direction', 'Party',
       'Total Amount (₹)', 'Interest Paid (₹)', 'Principal Paid (₹)',
@@ -1022,14 +997,14 @@ async function handleAPI(req, res, url) {
   }
 
   if (p === '/api/export/parties.csv' && method === 'GET') {
-    const parties = db.prepare('SELECT * FROM parties ORDER BY name COLLATE NOCASE ASC').all();
-    const loans = getAllEnrichedLoans(asOf);
+    const snap = await getAllDataSnapshot();
+    const loans = enrichAllLoansFromSnapshot(snap, asOf);
     const map = new Map();
-    for (const pt of parties) {
-      map.set(pt.id, { ...pt, lentOut: 0, borOut: 0, lentInt: 0, borInt: 0 });
+    for (const pt of snap.parties) {
+      map.set(Number(pt.id), { ...pt, lentOut: 0, borOut: 0, lentInt: 0, borInt: 0 });
     }
     for (const l of loans) {
-      const m = map.get(l.party_id);
+      const m = map.get(Number(l.party_id));
       if (!m || l.status !== 'active') continue;
       if (l.direction === 'lent') {
         m.lentOut += l.calc.total_outstanding;
@@ -1051,12 +1026,9 @@ async function handleAPI(req, res, url) {
   const loanCsvMatch = /^\/api\/export\/loan\/(\d+)\.csv$/.exec(p);
   if (loanCsvMatch && method === 'GET') {
     const loanId = Number(loanCsvMatch[1]);
-    const row = db.prepare(`
-      SELECT l.*, p.name AS party_name, p.phone AS party_phone
-      FROM loans l JOIN parties p ON p.id = l.party_id WHERE l.id = ?
-    `).get(loanId);
+    const row = await getLoanById(loanId);
     if (!row) return sendJSON(res, 404, { error: 'Loan not found.' });
-    const enriched = enrichLoan(row, asOf, true);
+    const enriched = await enrichLoan(row, asOf, true);
     const headers = ['Date / Range', 'Event', 'Description', 'Days', 'Base (₹)', 'Rate', 'Interest Delta (₹)', 'Principal Delta (₹)', 'Balance After (₹)'];
     const rows = enriched.calc.breakdown.map((b) => [
       b.from_date ? `${b.from_date} to ${b.to_date}` : b.date,
@@ -1069,18 +1041,20 @@ async function handleAPI(req, res, url) {
 
   // ---- Settings ----
   if (p === '/api/settings' && method === 'GET') {
-    return sendJSON(res, 200, { settings: getSettings(), db_path: DB_PATH });
+    const storage = getStorageInfo();
+    const settings = await getSettings();
+    return sendJSON(res, 200, { settings, storage, db_path: storage.label });
   }
 
   if (p === '/api/settings' && method === 'PUT') {
     const body = await readBody(req);
-    const updated = updateSettings(body);
-    return sendJSON(res, 200, { settings: updated });
+    const updated = await updateSettings(body);
+    return sendJSON(res, 200, { settings: updated, storage: getStorageInfo() });
   }
 
   // ---- Backup & Restore ----
   if (p === '/api/backup' && method === 'GET') {
-    const snapshot = exportBackup();
+    const snapshot = await exportBackup();
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Disposition': `attachment; filename="byajkhata-backup-${todayISO()}.json"`,
@@ -1092,23 +1066,19 @@ async function handleAPI(req, res, url) {
 
   if (p === '/api/restore' && method === 'POST') {
     const body = await readBody(req);
-    const result = restoreBackup(body);
+    const result = await restoreBackup(body);
     return sendJSON(res, 200, { ok: true, restored: result });
   }
 
   if (p === '/api/sample-data' && method === 'POST') {
-    loadSampleData();
+    await loadSampleData();
     return sendJSON(res, 201, { ok: true });
-  }
-
-  if (p === '/api/health' && method === 'GET') {
-    return sendJSON(res, 200, { ok: true, today: todayISO() });
   }
 
   return sendJSON(res, 404, { error: 'API endpoint not found.' });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
@@ -1119,17 +1089,25 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     console.error('[Server Error]', err);
     if (!res.headersSent) {
-      sendJSON(res, 400, { error: err.message || 'Internal server error' });
+      const status = err && Number.isInteger(err.statusCode) ? err.statusCode : 400;
+      sendJSON(res, status, { error: err.message || 'Internal server error' });
     }
   }
-});
+}
+
+const server = http.createServer(handleRequest);
 
 if (require.main === module) {
+  const storage = getStorageInfo();
   server.listen(PORT, '127.0.0.1', () => {
     console.log(`\n  ByajKhata Lending & Borrowing Ledger`);
     console.log(`  Open in browser: http://localhost:${PORT}`);
-    console.log(`  SQLite Database: ${DB_PATH}\n`);
+    console.log(`  Storage: ${storage.label}\n`);
+    if (!storage.configured) {
+      console.warn('  [Warning] Firebase credentials are not configured yet. Copy .env.example to .env and add your service account.\n');
+    }
   });
 }
 
-module.exports = server;
+server.handleRequest = handleRequest;
+module.exports = handleRequest;
