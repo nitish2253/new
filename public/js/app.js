@@ -703,7 +703,7 @@ async function renderSettings(container) {
     const body = Object.fromEntries(new FormData(e.target).entries());
     const saved = await api.saveSettings(body);
     state.settings = saved.settings;
-    document.getElementById('sidebar-business-name').textContent = state.settings.business_name || 'ByajKhata';
+    document.getElementById('sidebar-business-name').textContent = state.settings.business_name || 'Jagdamba';
     toast('Settings saved');
   });
 
@@ -1384,7 +1384,7 @@ async function init() {
     const sRes = await api.getSettings();
     state.settings = sRes.settings || {};
     state.dbPath = sRes.db_path || '';
-    document.getElementById('sidebar-business-name').textContent = state.settings.business_name || 'ByajKhata';
+    document.getElementById('sidebar-business-name').textContent = state.settings.business_name || 'Jagdamba';
   } catch (err) {
     console.warn('Settings load failed:', err);
   }

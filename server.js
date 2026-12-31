@@ -1100,7 +1100,7 @@ const server = http.createServer(handleRequest);
 if (require.main === module) {
   const storage = getStorageInfo();
   server.listen(PORT, '127.0.0.1', () => {
-    console.log(`\n  ByajKhata Lending & Borrowing Ledger`);
+    console.log(`\n  Jagdamba Lending & Borrowing Ledger`);
     console.log(`  Open in browser: http://localhost:${PORT}`);
     console.log(`  Storage: ${storage.label}\n`);
     if (!storage.configured) {

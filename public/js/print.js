@@ -4,7 +4,7 @@ function businessHeader(settings, docTitle, refLine) {
   return `
     <div class="print-header">
       <div>
-        <div class="print-brand">${escapeHtml(settings.business_name || 'ByajKhata Finance')}</div>
+        <div class="print-brand">${escapeHtml(settings.business_name || 'Jagdamba')}</div>
         ${settings.owner_name ? `<div>${escapeHtml(settings.owner_name)}</div>` : ''}
         ${settings.address ? `<div style="color:#444;">${escapeHtml(settings.address)}</div>` : ''}
         ${settings.phone ? `<div style="color:#444;">Ph: ${escapeHtml(settings.phone)}</div>` : ''}

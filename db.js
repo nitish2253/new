@@ -40,7 +40,7 @@ const COLLECTIONS = {
 };
 
 const DEFAULT_SETTINGS = {
-  business_name: 'ByajKhata Finance',
+  business_name: 'Jagdamba',
   owner_name: '',
   phone: '',
   address: '',
@@ -672,7 +672,7 @@ async function exportBackup() {
     .map(([key, value]) => ({ key, value }));
 
   return {
-    app: 'ByajKhata',
+    app: 'Jagdamba',
     version: 1,
     exported_at: nowISO(),
     data: {
